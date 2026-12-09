@@ -146,6 +146,17 @@ rowid, so gaps (1, 3, 4, 6 ...) are normal and are not lost messages. The drill 
 Try removing `OR IGNORE` from the INSERT in `room.ts` and re-running the drill: the retry
 wrapper in the Router will double-post. That is the Stage 2 lesson in one line.
 
+One layer owns retries, and it is the Router. Since 2026-11-05 the platform retries a call to a
+Durable Object by itself, up to four times, when the call fails with a retryable error before
+reaching the object
+([Automatic retries](https://developers.cloudflare.com/durable-objects/best-practices/automatic-retries/)).
+Left on, each of the Router's 3 attempts at a post would carry the platform's 5: 15 in all. So the
+Router asks for room stubs with `retry: { maxRetries: 0 }`, and `withRetry()` is the only retry a
+post gets: at most 3 attempts, each one a `router.retry` line in the log. The two kinds of retry
+differ. The platform never re-runs a method that may already have run, unless the method is marked
+`retryable()`. The Router's loop retries any error flagged retryable, including one that arrives
+after the write has landed, which is why it needs I3.
+
 ## Free plan notes
 
 100k requests/day shared by Workers and DOs; 10 ms CPU per invocation; 5M DO rows read/day;

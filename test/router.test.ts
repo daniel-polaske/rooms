@@ -4,8 +4,9 @@
  */
 import { env } from "cloudflare:workers";
 import { createExecutionContext, createMessageBatch, getQueueResult, waitOnExecutionContext } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import worker from "../src/index";
+import type { RoomDO } from "../src/room";
 
 type IncomingRequest = Parameters<typeof worker.fetch>[0];
 const call = async (path: string, init?: RequestInit) => {
@@ -205,5 +206,128 @@ describe("WebSockets (hibernation API)", () => {
     expect(eb).toMatchObject({ type: "message", msg_id: "c-1" });
     a.close(1000, "done");
     b.close(1000, "done");
+  });
+});
+
+/**
+ * Who retries a call to a room. The platform retries Durable Object calls by
+ * itself since 2026-11-05; the Router turns that off for room stubs and keeps
+ * its own loop around post() as the only retry (README, "Invariants").
+ *
+ * Local workerd does not flag a reset as retryable (an injected abort comes
+ * back `retryable: false`), so the Router's loop never runs here on its own.
+ * The failures below are simulated by standing in front of the real stub;
+ * everything behind the stand-in is the real object and the real SQLite.
+ */
+describe("Retries: the Router's loop is the only one", () => {
+  type RoomStub = ReturnType<typeof env.ROOM.getByName>;
+  type StubOptions = Parameters<typeof env.ROOM.getByName>[1];
+  type PostArgs = Parameters<RoomDO["post"]>;
+
+  /** The real bindings with a tap on ROOM: records how the Router asks for a room, and lets a test front the stub. */
+  const tap = (front: (real: RoomStub) => unknown = (real) => real) => {
+    const asked: { name: string; options: StubOptions }[] = [];
+    const tapped = {
+      ...env,
+      ROOM: {
+        getByName: (name: string, options?: StubOptions) => {
+          asked.push({ name, options });
+          return front(env.ROOM.getByName(name, options));
+        },
+      },
+    } as unknown as Env;
+    const send = async (path: string, init?: RequestInit) => {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(new Request(`http://rooms.test${path}`, init) as unknown as IncomingRequest, tapped, ctx);
+      await waitOnExecutionContext(ctx);
+      return res;
+    };
+    return { asked, send };
+  };
+  /** What the runtime throws when an object is reset under a call: an error flagged retryable. */
+  const reset = () => Object.assign(new Error("simulated: the object was reset"), { retryable: true });
+  const captureLogs = () => vi.spyOn(console, "log").mockImplementation(() => {});
+  /** The structured log lines with this event name, in order. */
+  const logged = (spy: MockInstance, event: string) =>
+    spy.mock.calls.flatMap(([line]) => {
+      try {
+        const l = JSON.parse(String(line)) as { event?: string; [k: string]: unknown };
+        return l.event === event ? [l] : [];
+      } catch {
+        return [];
+      }
+    });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("asks the platform for room stubs with its own retries off, for writes and reads alike", async () => {
+    const { asked, send } = tap();
+    expect((await send("/api/rooms/owner/messages", json({ msg_id: "o-1", body: "x" }))).status).toBe(201);
+    expect((await send("/api/rooms/owner/messages")).status).toBe(200);
+    const off = { retry: { maxRetries: 0 } };
+    expect(asked).toEqual([{ name: "owner", options: off }, { name: "owner", options: off }]);
+  });
+
+  it("a retry after a write that landed is a duplicate, not a second message", async () => {
+    let attempts = 0;
+    const { send } = tap((real) => ({
+      setName: (name: string) => real.setName(name),
+      // The write lands, then the reply is lost: the Router sees a retryable failure.
+      post: async (...args: PostArgs) => {
+        const r = await real.post(...args);
+        if (++attempts === 1) throw reset();
+        return r;
+      },
+    }));
+    const logs = captureLogs();
+    const res = await send("/api/rooms/lost-reply/messages", json({ msg_id: "lr-1", author: "dan", body: "once" }));
+    expect(res.status).toBe(200); // the second attempt found the row the first one wrote
+    const acked = (await res.json()) as { seq: number; msg_id: string; duplicate: boolean };
+    expect(acked).toMatchObject({ msg_id: "lr-1", duplicate: true });
+    expect(attempts).toBe(2);
+    expect(logged(logs, "router.retry")).toMatchObject([{ attempt: 1, error: "simulated: the object was reset" }]);
+    // I3 is what makes that retry safe: one row, with the seq the client was given.
+    expect(await (await call("/api/rooms/lost-reply/messages")).json()).toMatchObject([{ msg_id: "lr-1", seq: acked.seq, body: "once" }]);
+    expect(await (await call("/api/rooms/lost-reply")).json()).toMatchObject({ messages: 1 });
+  });
+
+  it("gives up after three attempts and reports the failure as retryable", async () => {
+    let attempts = 0;
+    const { send } = tap((real) => ({
+      setName: (name: string) => real.setName(name),
+      post: async () => {
+        attempts++;
+        throw reset();
+      },
+    }));
+    const logs = captureLogs();
+    const timers = vi.spyOn(globalThis, "setTimeout"); // a tap: the timers still run
+    const res = await send("/api/rooms/gives-up/messages", json({ msg_id: "gu-1", body: "never lands" }));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: "simulated: the object was reset", retryable: true });
+    expect(attempts).toBe(3);
+    expect(logged(logs, "router.retry").map((l) => l.attempt)).toEqual([1, 2, 3]);
+    // The wait between attempts doubles: 50 ms, then 100 ms.
+    const waits = timers.mock.calls.map(([, ms]) => ms);
+    expect(waits.filter((ms) => ms === 50 || ms === 100)).toEqual([50, 100]);
+    expect(logged(logs, "http.error")).toMatchObject([{ path: "/api/rooms/gives-up/messages", error: "simulated: the object was reset", retryable: true }]);
+    expect(await (await call("/api/rooms/gives-up/messages")).json()).toEqual([]);
+  });
+
+  it("does not retry a failure that is not flagged retryable", async () => {
+    let attempts = 0;
+    const { send } = tap((real) => ({
+      setName: (name: string) => real.setName(name),
+      post: async () => {
+        attempts++;
+        throw new Error("simulated: a bug in the object");
+      },
+    }));
+    const logs = captureLogs();
+    const res = await send("/api/rooms/no-retry/messages", json({ msg_id: "nr-1", body: "x" }));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: "simulated: a bug in the object", retryable: false });
+    expect(attempts).toBe(1);
+    expect(logged(logs, "router.retry")).toEqual([]);
+    expect(logged(logs, "http.error")).toMatchObject([{ error: "simulated: a bug in the object", retryable: false }]);
   });
 });
