@@ -32,6 +32,21 @@ const json = (data: unknown, status = 200, headers: Record<string, string> = {})
 
 const ROOM_NAME = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 
+/**
+ * How the Router asks the platform for a room: with the platform's own retries off.
+ *
+ * Since 2026-11-05 the runtime retries a call to a Durable Object by itself, up
+ * to four times, when the call fails with a retryable error before it reaches
+ * the object. The Router has its own loop around post() (withRetry, below), and
+ * each of its attempts would carry the runtime's: 3 x 5 = 15 attempts for one
+ * post. One layer has to own retries. Here it is the Router, because its
+ * retries are the ones a drill can see: each is a `router.retry` log line.
+ *
+ * The setting covers every call made through the stub, reads included. They
+ * fail on the first error, as they did before the platform retried anything.
+ */
+const ROOM_STUB = { retry: { maxRetries: 0 } } satisfies DurableObjectNamespaceGetDurableObjectOptions;
+
 /** What the Router reports about a failure. Objects mark resets as retryable; everything else is not. */
 function describe(e: unknown): { message: string; retryable: boolean } {
   const err = e as { message?: unknown; retryable?: unknown } | null;
@@ -153,7 +168,7 @@ async function routeRoom(ctx: RouteContext, name: string, sub: string | undefine
   const { request, env, url } = ctx;
   // idFromName is deterministic: the same name always maps to the same object,
   // wherever in the world it currently lives. That one line is the sharding.
-  const room = env.ROOM.getByName(name);
+  const room = env.ROOM.getByName(name, ROOM_STUB);
 
   const handlers: Record<string, () => Promise<Response>> = {
     "GET": async () => { await room.setName(name); return json(await room.status()); },
@@ -192,8 +207,10 @@ async function postMessage(ctx: RouteContext, room: RoomStub, name: string): Pro
   // A verified person is the author, whatever the body says; a service token keeps the body's author.
   const author = caller?.kind === "user" ? caller.id : (body.author ?? "anon");
   await room.setName(name);
-  // Retry only errors the runtime marks retryable (object reset, etc.).
-  // Safe because post() is idempotent on msg_id. Remove the idempotency and
+  // The only retry a post gets: the platform's own are off (ROOM_STUB). It
+  // retries any error the runtime flags retryable (object reset, etc.), and
+  // such an error can arrive after the write has landed, so the loop is safe
+  // only because post() is idempotent on msg_id. Remove the idempotency and
   // this wrapper will double-post: that is the Stage 2 lesson.
   const r = await withRetry(() => room.post(msgId, author, body.body!, childSpan(trace)));
   return json({ ...r, msg_id: msgId }, r.duplicate ? 200 : 201);
